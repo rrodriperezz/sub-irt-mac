@@ -7,7 +7,12 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from transcribe import FRAME, MAX_CHUNK, PAUSE, Overlay, chunks, ffmpeg_command, read_frames
+import queue
+
+from transcribe import (
+    FRAME, MAX_CHUNK, PARTIAL_EVERY, PAUSE, Overlay, Segmenter, chunks, drain,
+    ffmpeg_command, read_frames, worth_transcribing,
+)
 
 VOICE = np.full(FRAME, 0.5, np.float32)
 SILENCE = np.zeros(FRAME, np.float32)
@@ -25,6 +30,45 @@ def test_pause_closes_the_chunk():
 def test_continuous_voice_is_split_at_max():
     result = list(chunks([VOICE] * (MAX_CHUNK + 5)))
     assert [len(c) // FRAME for c in result] == [MAX_CHUNK, 5]
+
+
+def feed_all(frames):
+    seg = Segmenter()
+    events = [e for f in frames if (e := seg.feed(f))]
+    return [(len(audio) // FRAME, final) for audio, final in events]
+
+
+def test_partials_grow_every_500ms_while_talking():
+    events = feed_all([VOICE] * (PARTIAL_EVERY * 3) + [SILENCE] * PAUSE)
+    n = PARTIAL_EVERY
+    assert events == [(n, False), (2 * n, False), (3 * n, False), (3 * n + PAUSE, True)]
+
+
+def test_no_partials_during_silence():
+    assert feed_all([SILENCE] * 50) == []
+
+
+def test_partial_counter_restarts_after_final():
+    short = PARTIAL_EVERY - 1  # too short for a partial of its own
+    events = feed_all([VOICE] * short + [SILENCE] * PAUSE + [VOICE] * PARTIAL_EVERY)
+    assert events == [(short + PAUSE, True), (PARTIAL_EVERY, False)]
+
+
+def test_worth_transcribing_skips_outdated_partials():
+    a, b, c, d = (np.zeros(1),) * 4
+    events = [(a, False), (b, False), (c, True), (d, False)]
+    assert [final for _, final in worth_transcribing(events)] == [True, False]
+    assert worth_transcribing(events)[1][0] is d
+    assert worth_transcribing([(a, False), (b, False)]) == [(b, False)]
+    assert worth_transcribing([]) == []
+
+
+def test_drain_takes_everything_queued():
+    q = queue.Queue()
+    for i in range(5):
+        q.put(i)
+    assert drain(q) == [0, 1, 2, 3, 4]
+    assert q.empty()
 
 
 def test_read_frames_drops_incomplete_tail():

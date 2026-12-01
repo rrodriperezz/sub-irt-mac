@@ -1,6 +1,7 @@
 """Live subtitles for whatever is playing on the Mac: BlackHole -> ffmpeg -> Whisper -> overlay."""
 
 import argparse
+import queue
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ FRAME = SR // 10  # 100 ms
 THRESHOLD = 0.01  # RMS below this counts as silence
 PAUSE = 6  # 600 ms of silence closes a chunk
 MAX_CHUNK = 80  # 8 s: longer text doesn't fit comfortably in two lines
+PARTIAL_EVERY = 5  # 500 ms: how often the subtitle refreshes while someone talks
 
 
 def ffmpeg_command(fmt: str, source: str) -> list[str]:
@@ -31,19 +33,69 @@ def read_frames(stream):
         yield np.frombuffer(data, np.int16).astype(np.float32) / 32768
 
 
-def chunks(frames):
-    """Group frames into chunks, split on each pause or every 8 s."""
-    chunk, silence = [], 0
-    for frame in frames:
+class Segmenter:
+    """Cut frames into chunks on each pause or every 8 s.
+
+    While a chunk is still open it is also offered every 500 ms as a partial,
+    so the subtitle can grow while the person is still talking.
+    """
+
+    def __init__(self) -> None:
+        self.chunk: list[np.ndarray] = []
+        self.silence = 0
+        self.since_partial = 0
+
+    def feed(self, frame: np.ndarray) -> tuple[np.ndarray, bool] | None:
+        """Return (audio, final) when there is something to transcribe."""
         sound = np.sqrt(np.mean(frame**2)) > THRESHOLD
-        if sound or chunk:
-            chunk.append(frame)
-        silence = 0 if sound else silence + 1
-        if chunk and (silence >= PAUSE or len(chunk) >= MAX_CHUNK):
-            yield np.concatenate(chunk)
-            chunk, silence = [], 0
-    if chunk:
-        yield np.concatenate(chunk)
+        if sound or self.chunk:
+            self.chunk.append(frame)
+            self.since_partial += 1
+        self.silence = 0 if sound else self.silence + 1
+        if self.chunk and (self.silence >= PAUSE or len(self.chunk) >= MAX_CHUNK):
+            return self.flush()
+        # No refresh during a pause: no new words, and the final is coming soon
+        if self.chunk and sound and self.since_partial >= PARTIAL_EVERY:
+            self.since_partial = 0
+            return np.concatenate(self.chunk), False
+        return None
+
+    def flush(self) -> tuple[np.ndarray, bool] | None:
+        """Close the open chunk, if any, as final."""
+        if not self.chunk:
+            return None
+        audio = np.concatenate(self.chunk)
+        self.chunk, self.silence, self.since_partial = [], 0, 0
+        return audio, True
+
+
+def chunks(frames):
+    """Final chunks only: split on each pause or every 8 s."""
+    seg = Segmenter()
+    for frame in frames:
+        if (event := seg.feed(frame)) and event[1]:
+            yield event[0]
+    if event := seg.flush():
+        yield event[0]
+
+
+def worth_transcribing(events):
+    """Every final, plus a partial only if nothing newer came after it.
+
+    When Whisper falls behind, old partials are already out of date; skipping
+    them keeps the subtitle close to what is being said now.
+    """
+    return [e for i, e in enumerate(events) if e[1] or i == len(events) - 1]
+
+
+def drain(q: queue.Queue) -> list:
+    """Wait for at least one item, then take everything else already queued."""
+    items = [q.get()]
+    while True:
+        try:
+            items.append(q.get_nowait())
+        except queue.Empty:
+            return items
 
 
 class Overlay(QLabel):
@@ -92,16 +144,42 @@ def listen(args: argparse.Namespace, bridge: Bridge) -> None:
     model = WhisperModel(args.model, device="cpu", compute_type="int8")
     ffmpeg = subprocess.Popen(ffmpeg_command(args.format, args.input), stdout=subprocess.PIPE)
     print(f"Listening to {args.input} (Ctrl+C to quit)", file=sys.stderr)
-    for audio in chunks(read_frames(ffmpeg.stdout)):
-        # vad_filter stops Whisper from hallucinating text on noise-only chunks
-        segments, _ = model.transcribe(
-            audio, language=args.language, beam_size=1, vad_filter=True,
-            condition_on_previous_text=False,
-        )
-        text = " ".join(s.text.strip() for s in segments)
-        if text:
-            print(text, flush=True)
-            bridge.text.emit(text)
+
+    # Read audio in its own thread: while Whisper is busy, ffmpeg's pipe would fill up
+    # (it holds ~2 s) and audio would be lost
+    frames: queue.Queue = queue.Queue()
+
+    def read() -> None:
+        for frame in read_frames(ffmpeg.stdout):
+            frames.put(frame)
+        frames.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+
+    seg = Segmenter()
+    ended = False
+    while not ended:
+        events = []
+        for frame in drain(frames):
+            if frame is None:
+                ended = True
+                break
+            if event := seg.feed(frame):
+                events.append(event)
+        if ended and (event := seg.flush()):
+            events.append(event)
+
+        for audio, final in worth_transcribing(events):
+            # vad_filter stops Whisper from hallucinating text on noise-only chunks
+            segments, _ = model.transcribe(
+                audio, language=args.language, beam_size=1, vad_filter=True,
+                condition_on_previous_text=False,
+            )
+            text = " ".join(s.text.strip() for s in segments)
+            if text:
+                if final:
+                    print(text, flush=True)
+                bridge.text.emit(text)
     # CTranslate2 aborts with "terminate called" if it's destroyed during interpreter shutdown
     del model
     bridge.done.emit()
