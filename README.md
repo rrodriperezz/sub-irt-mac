@@ -1,10 +1,10 @@
 # sub-irt-mac
 
-subtitulos en vivo de lo que suena en la mac. es una version chica de sub_irt.
+live subtitles for whatever is playing on your mac.
 
-agarra el audio con blackhole, lo pasa por whisper y lo muestra abajo en la pantalla.
+it grabs the audio with blackhole, runs it through whisper and shows the text at the bottom of the screen.
 
-## instalar
+## install
 
 ```
 brew install blackhole-2ch ffmpeg uv
@@ -12,19 +12,19 @@ uv venv --python 3.12
 uv pip install -r requirements.txt
 ```
 
-despues de instalar blackhole hay que reiniciar la mac.
+restart the mac after installing blackhole.
 
-en configuracion de audio midi crear un dispositivo de salida multiple con los auriculares y blackhole 2ch, y ponerlo como salida en ajustes > sonido. si no, el audio no llega a blackhole.
+in audio midi setup, create a multi-output device with your headphones and blackhole 2ch, then pick it as the output in system settings > sound. otherwise no audio reaches blackhole.
 
-## usar
+## run
 
 ```
-.venv/bin/python transcribir.py
+.venv/bin/python transcribe.py
 ```
 
-la primera vez pide permiso de microfono para la terminal, hay que darlo.
+the first time it asks for microphone permission for the terminal, allow it.
 
-`--idioma es` si es todo en español. `--modelo turbo` si queres que sea mas preciso.
+`--language es` if everything is in one language. `--model turbo` if you want it more accurate.
 
 ## tests
 

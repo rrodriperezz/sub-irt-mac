@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
-      - name: ffmpeg y librerias de Qt
+      - name: ffmpeg and qt libraries
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
             brew install ffmpeg

@@ -1,2 +1,2 @@
-# Para correr los tests (CI y local)
+# for running the tests (ci and local)
 pytest==8.4.2
