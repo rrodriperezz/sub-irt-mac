@@ -1,0 +1,2 @@
+# Para correr los tests (CI y local)
+pytest==8.4.2
